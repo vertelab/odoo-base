@@ -1,6 +1,7 @@
 attachment_exif/security/ir.model.access.csv
 attachment_exif/static/description/index.html
 attachment_exif/tests/test_module_load.py
+attachment_exif/tests/test_pfile_sync.py
 attachment_exif/views/ir_attachment_view.xml
 attachment_notebook/static/description/index.html
 attachment_notebook/tests/test_module_load.py
@@ -292,9 +293,12 @@ boat_booking/views/website.xml
 cron_tick/data/config_data.xml
 cron_tick/data/cron_log_data.xml
 cron_tick/data/cron_tick_data.xml
+cron_tick/migrations/18.0.2.2.0/post-migrate.py
 cron_tick/models/cron_task.py
+cron_tick/models/cron_task_log_line.py
 cron_tick/models/poison_probe.py
 cron_tick/security/ir.model.access.csv
+cron_tick/tests/test_cron_task_result.py
 discuss_multi_thread/static/description/index.html
 discuss_multi_thread/static/src/js/message_actions.js
 discuss_multi_thread/tests/test_module_load.py

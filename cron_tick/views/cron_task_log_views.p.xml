@@ -27,10 +27,18 @@
                 <field name="trigger"/>
                 <field name="trigger_detail" optional="show"/>
                 <field name="duration_ms" optional="show"/>
+                <field name="result_count" optional="show"/>
+                <field name="result_failed" optional="show"/>
+                <field name="result_remaining" optional="hide"/>
+                <field name="result_tokens" optional="hide"/>
                 <field name="module" optional="hide"/>
                 <field name="technical_name" optional="hide"/>
                 <field name="user_id" optional="show"/>
-                <field name="text" optional="show"/>
+                <!-- `summary or text` — the run's own sentence when it has
+                     one, the engine's "Ran in N ms." otherwise. -->
+                <field name="result_summary" optional="show"
+                       string="Summary"/>
+                <field name="text" optional="hide"/>
             </list>
         </field>
     </record>
@@ -55,12 +63,48 @@
                         </group>
                         <group string="Result">
                             <field name="duration_ms"/>
+                            <field name="result_count"/>
+                            <field name="result_failed"/>
+                            <field name="result_remaining"/>
+                            <field name="result_tokens"/>
                             <field name="module"/>
                             <field name="technical_name"/>
                         </group>
                     </group>
+                    <group string="Summary" colspan="2">
+                        <field name="result_summary" nolabel="1"
+                               readonly="1"
+                               invisible="not result_summary"/>
+                    </group>
                     <group string="Text" colspan="2">
                         <field name="text" nolabel="1" readonly="1"/>
+                    </group>
+                    <group string="Objects" colspan="2"
+                           invisible="not log_line_ids">
+                        <field name="log_line_ids" nolabel="1" readonly="1">
+                            <list string="Objects"
+                                  decoration-danger="role == 'failed'">
+                                <field name="model"/>
+                                <field name="res_id"/>
+                                <field name="role" widget="badge"
+                                       decoration-danger="role == 'failed'"
+                                       decoration-success="role == 'created'"
+                                       decoration-info="role == 'updated'"
+                                       decoration-muted="role == 'deleted'"/>
+                                <field name="result_model"/>
+                                <field name="result_id"/>
+                                <field name="detail"/>
+                                <button name="action_open_target"
+                                        type="object"
+                                        string="Open"
+                                        icon="fa-external-link"/>
+                            </list>
+                        </field>
+                    </group>
+                    <group string="Raw data" colspan="2"
+                           invisible="not result_json">
+                        <field name="result_json" nolabel="1" readonly="1"
+                               widget="json"/>
                     </group>
                 </sheet>
             </form>
@@ -92,6 +136,13 @@
                 <filter name="filter_skipped" string="Skipped"
                         domain="[('status', '=', 'skipped')]"/>
                 <separator/>
+                <filter name="filter_result_failed" string="Objects failed"
+                        domain="[('result_failed', '&gt;', 0)]"/>
+                <filter name="filter_result_remaining" string="Objects remaining"
+                        domain="[('result_remaining', '&gt;', 0)]"/>
+                <filter name="filter_result_tokens" string="Used tokens"
+                        domain="[('result_tokens', '&gt;', 0)]"/>
+                <separator/>
                 <filter name="filter_today" string="Today"
                         domain="[('run_at', '&gt;=', (context_today() - relativedelta(days=0)).strftime('%Y-%m-%d 00:00:00'))]"/>
                 <filter name="filter_7_days" string="Last 7 days"
@@ -114,6 +165,12 @@
                             context="{'group_by': 'trigger'}"/>
                     <filter name="group_day" string="Day"
                             context="{'group_by': 'run_at:day'}"/>
+                    <!-- Grouping by an object row's role is not supported
+                         on a One2many (`group_by` takes a field of the
+                         model). The role is visible per row in the form;
+                         filter on it there. -->
+                    <filter name="group_result_failed" string="Objects Failed"
+                            context="{'group_by': 'result_failed'}"/>
                 </group>
             </search>
         </field>
