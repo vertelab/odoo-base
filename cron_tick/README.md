@@ -145,6 +145,7 @@ All three triggers go through **one** method, `_run_locked_task()`:
 
 ```
 lock → savepoint → _run() → _record_success/_record_failure → _log_run_record
+                              ↑ return value captured here, parsed before the log
 ```
 
 `_cron_tick()` and `_execute()` only differ in what they pass as
@@ -169,6 +170,10 @@ The run log keeps every run.
 | `user_id`        | Who pressed "Run now" (manual only)                      |
 | `duration_ms`    | Measured run time (0 for locked/skipped)                 |
 | `text`           | Short description; the error message for a failure       |
+| `result_count`, `result_failed`, `result_remaining`, `result_tokens` | The run's counters — see [Result](#result) |
+| `result_summary` | One sentence for the list view                           |
+| `result_json`    | Raw result data (metrics, truncation markers)            |
+| `log_line_ids`   | One row per object the run touched (`cron.task.log.line`) |
 
 **Order:** `_order = 'run_at desc, id desc'` — newest first, in the list view
 and in the smart button's list. The view sets no `default_order`, so it cannot
@@ -195,6 +200,129 @@ the `cron_log_cleanup` task (cadence `daily`), which calls
 
 - `0` (or less) **disables** cleanup — that is the rollback switch.
 - An unparsable value falls back to 90 with a warning in the log.
+
+## Result
+
+A run that indexes 37 documents, syncs 164 minions or creates 4 monthly
+summaries used to leave the same trace as one that did nothing: `Ran in
+340 ms.` The engine now **takes the return value** of the task method and
+stores it on the run log. A task that reports nothing behaves exactly as
+before.
+
+### The convention
+
+A task method may return a dict in this shape:
+
+```python
+def _my_task(self):
+    ...
+    return {
+        'result': {
+            'count': 21,              # objects the run touched
+            'failed': 3,              # objects it failed on
+            'remaining': 143,         # objects left for the next run
+            'tokens': 12400,          # billing tokens consumed
+            'summary': '21 measured, 143 remaining',  # one sentence
+        },
+        'metrics': {'cap': 40, 'queue_depth': 180},    # → result_json
+        'objects': [
+            {'model': 'dms.file', 'id': 17, 'role': 'created',
+             'result': ['ai.okf.concept', 4821]},
+            {'model': 'dms.file', 'id': 18, 'role': 'failed',
+             'detail': 'a lock timeout'},
+        ],
+    }
+```
+
+Every key is optional. The engine reads **only** the five keys under
+`result`; everything under `metrics` goes into `result_json` without
+interpretation; `objects` is stored, not interpreted.
+
+### Tolerant interpretation
+
+| Return value | Behaviour |
+|---|---|
+| `dict` with `result`/`metrics`/`objects` | full interpretation |
+| `dict` with other keys | whole dict → `result_json`, no counters |
+| `int` | `result_count = int` |
+| `None` / `False` | nothing |
+| `list` | whole list → `result_json` (`{'value': [...]}`) |
+| not JSON-serialisable | `result_json` empty, run stays `ok` |
+
+An unknown return value **never** turns a successful run into a failed one.
+
+### The five counters
+
+| Field | Meaning |
+|---|---|
+| `result_count` | Objects the run touched |
+| `result_failed` | Objects that failed |
+| `result_remaining` | Objects left for the next run |
+| `result_tokens` | Billing tokens consumed |
+| `result_summary` | One sentence, shown in the list view instead of `text` |
+
+**Empty, never zero.** A counter the task did not report is `NULL`, not `0` —
+`0` would claim a measurement that was not made. The counters use
+`NullableInteger` (a `fields.Integer` subclass) for exactly this reason:
+Odoo's `Integer` coerces `None` to `0` on write.
+
+`result_tokens` therefore distinguishes two cases: **`0`** = the run was
+measured and consumed no tokens (no LLM call); **empty** = it could not be
+measured. The same distinction holds for `result_count = 0` (measured,
+created nothing) vs `NULL` (not reported).
+
+### Object rows — `cron.task.log.line`
+
+One row per object the run touched. `model`/`res_id` is the object;
+`result_model`/`result_id` is what it produced, when it produced something —
+both sides on the same row, so `dms.file,17 → ai.okf.concept,4821` is
+answerable.
+
+`role` is one of:
+
+| Role | Meaning |
+|---|---|
+| `created` | The run produced it |
+| `updated` | The run changed it in place |
+| `deleted` | The run removed it |
+| `failed` | The run could not process it — see `detail` |
+| `external` | A remote system was touched (no row is written by the engine) |
+| `read` | The run only looked at it |
+
+A source that produced **two** targets is **two rows**. A source that
+produced nothing gets **no row** — a post that was not turned into anything
+is a queue, not an event. A run that only touched a remote system has no
+rows; its scope is the counters.
+
+A partial failure (`failed > 0` with the run completing) is `status = 'ok'`.
+The failure is visible on `result_failed`, not on `status`.
+
+Rows are removed with the log record by the retention cleanup
+(`ondelete='cascade'`).
+
+**Opening an object:** each row has an *Open* button that calls the target
+model's own `get_formview_action()`, so its view and access rules apply. A row
+whose object was deleted stays in the list — that is what happened — and
+opening it gives a readable message, not a crash.
+
+### Truncation
+
+`cron_tick.result_objects_max` (system parameter, **default 100**). A run that
+touches more stores the first N rows and sets `objects_truncated: true` and
+`objects_count: <real count>` in `result_json`. The form view shows the stored
+rows; the markers say the list is incomplete. `0` (or less) disables the cap.
+
+### Failed runs have no result
+
+A run that raised has nothing to report: the method threw, so there is no
+return value. The log is `status = 'error'` with empty result fields and no
+object rows.
+
+### Token measurement belongs to the task
+
+The engine cannot measure tokens — it knows nothing about an LLM session. The
+value comes from the task, in `result.tokens`. A task that cannot determine
+its consumption leaves the key out (→ `NULL`), it does not report `0`.
 
 ## Chatter
 

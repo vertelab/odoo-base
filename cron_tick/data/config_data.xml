@@ -11,5 +11,12 @@
             <field name="key">cron_tick.webhook_enabled</field>
             <field name="value">True</field>
         </record>
+        <!-- Cap on how many object rows one run stores (design D4).
+             A run that touches more stores the first N and marks the list
+             truncated. 0 or less disables the cap. -->
+        <record id="config_result_objects_max" model="ir.config_parameter">
+            <field name="key">cron_tick.result_objects_max</field>
+            <field name="value">100</field>
+        </record>
     </data>
 </odoo>

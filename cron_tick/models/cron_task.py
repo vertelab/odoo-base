@@ -27,6 +27,7 @@ THE ENGINE OWNS THE RUN HISTORY
 """
 
 import hashlib
+import json
 import logging
 import time
 
@@ -37,6 +38,18 @@ from odoo import _, SUPERUSER_ID, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
 _logger = logging.getLogger(__name__)
+
+# Cap on how many object rows one run may store (design D4). Read from
+# `cron_tick.result_objects_max` so it can be changed without a code change,
+# for the same reason as the retention window.
+DEFAULT_RESULT_OBJECTS_MAX = 100
+
+# The five counter keys the engine reads from a conventional result. Any
+# other key is context and belongs in `result_json` (design D2).
+RESULT_COUNTER_KEYS = ('count', 'failed', 'remaining', 'tokens', 'summary')
+
+# The six roles an object row may carry (design D3).
+RESULT_ROLES = ('created', 'updated', 'deleted', 'failed', 'external', 'read')
 
 # Cadence → approximate number of seconds. Used only for overdue detection
 # and logging — NOT for scheduling (the tick cron owns that).
@@ -579,6 +592,194 @@ class CronTask(models.Model):
                 'cleanup — the connection may be gone. The failure record '
                 'is lost; the scheduler continues.')
 
+    def _parse_result(self, value):
+        """Interpret what a task method returned. Tolerant, never raises.
+
+        Returns `(counters, metrics, objects)`:
+
+            counters  dict with a subset of count/failed/remaining/tokens/
+                      summary, each already the right type
+            metrics   dict for `result_json` (raw context, truncation
+                      markers)
+            objects   list of object-row dicts, already validated
+
+        The convention (design D2) is a dict with `result`, `metrics` and
+        `objects`. Everything else is tolerated:
+
+            dict with result/metrics/objects   full interpretation
+            dict with other keys              whole dict → result_json
+            int                               result_count = int
+            None / False                      nothing
+            list                              whole list → result_json
+            not JSON-serialisable             result_json empty, run ok
+
+        An unknown return value must NEVER turn a successful run into a
+        failed one — the run is `ok` whatever this returns.
+        """
+        counters = {}
+        metrics = {}
+        objects = []
+
+        if value is None or value is False:
+            return counters, metrics, objects
+
+        # A bare number is the count. `bool` is an `int` subclass — `True`
+        # is not a count, and `False` was handled above.
+        if isinstance(value, int) and not isinstance(value, bool):
+            counters['count'] = value
+            return counters, metrics, objects
+
+        if isinstance(value, dict):
+            if not any(key in value for key in
+                       ('result', 'metrics', 'objects')):
+                # An unrecognised dict: keep it whole as raw data.
+                if self._is_json_safe(value):
+                    metrics = value
+                return counters, metrics, objects
+
+            raw_result = value.get('result')
+            if isinstance(raw_result, dict):
+                counters = self._parse_counters(raw_result)
+            # A `result` that is not a dict (a string, a list) is ignored
+            # rather than guessed at — the raw value is preserved below.
+
+            raw_metrics = value.get('metrics')
+            if isinstance(raw_metrics, dict):
+                metrics.update(raw_metrics)
+            elif raw_metrics is not None:
+                metrics['metrics'] = raw_metrics
+
+            raw_objects = value.get('objects')
+            if isinstance(raw_objects, list):
+                objects = self._parse_objects(raw_objects)
+            elif raw_objects is not None:
+                metrics['objects'] = raw_objects
+
+            # Preserve anything unrecognised so nothing is silently lost.
+            for key, item in value.items():
+                if key not in ('result', 'metrics', 'objects'):
+                    metrics[key] = item
+
+            if not self._is_json_safe(metrics):
+                _logger.warning(
+                    'cron.task %s: the result could not be serialised — '
+                    'result_json is left empty', self.technical_name)
+                metrics = {}
+            return counters, metrics, objects
+
+        # A list, a string, anything else: keep it as raw data when it can be
+        # serialised, otherwise drop it. The run stays ok either way.
+        if self._is_json_safe(value):
+            metrics = {'value': value}
+        return counters, metrics, objects
+
+    @staticmethod
+    def _parse_counters(raw):
+        """Pick the five known counters out of a `result` dict.
+
+        Each value is coerced to its type; a value that cannot be coerced
+        is left out (the field stays empty, not 0 — design D5/D11).
+        """
+        counters = {}
+        for key in RESULT_COUNTER_KEYS:
+            if key not in raw:
+                continue
+            item = raw[key]
+            if item is None:
+                continue
+            if key == 'summary':
+                text = str(item).strip()
+                if text:
+                    counters['summary'] = text[:255]
+                continue
+            try:
+                counters[key] = int(item)
+            except (TypeError, ValueError):
+                _logger.debug(
+                    'cron.task: result[%r]=%r is not an int — left empty',
+                    key, item)
+        return counters
+
+    def _parse_objects(self, raw_objects):
+        """Validate the `objects` list into row dicts.
+
+        A row without `model`/`res_id` cannot be stored (`required=True`)
+        and an unknown `role` would break the selection — both are dropped
+        rather than allowed to fail the log write.
+        """
+        rows = []
+        for item in raw_objects:
+            if not isinstance(item, dict):
+                continue
+            model = item.get('model')
+            res_id = item.get('id', item.get('res_id'))
+            role = item.get('role') or 'read'
+            if not model or res_id is None or role not in RESULT_ROLES:
+                _logger.debug(
+                    'cron.task %s: dropping an invalid object row %r',
+                    self.technical_name, item)
+                continue
+            try:
+                res_id = int(res_id)
+            except (TypeError, ValueError):
+                continue
+            row = {
+                'model': str(model),
+                'res_id': res_id,
+                'role': role,
+            }
+            target = item.get('result')
+            if isinstance(target, (list, tuple)) and len(target) == 2:
+                try:
+                    row['result_id'] = int(target[1])
+                    row['result_model'] = str(target[0])
+                except (TypeError, ValueError):
+                    pass
+            detail = item.get('detail')
+            if detail:
+                row['detail'] = str(detail)[:255]
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def _is_json_safe(value):
+        """True when `value` can be stored in a `fields.Json` column."""
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    def _result_objects_max(self):
+        """Read `cron_tick.result_objects_max` (default 100).
+
+        A value of 0 or less disables the cap — the documented switch for a
+        run that legitimately touches many objects.
+        """
+        raw = self.env['ir.config_parameter'].sudo().get_param(
+            'cron_tick.result_objects_max', DEFAULT_RESULT_OBJECTS_MAX)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            _logger.warning(
+                'cron.task: invalid cron_tick.result_objects_max=%r — '
+                'using %s', raw, DEFAULT_RESULT_OBJECTS_MAX)
+            return DEFAULT_RESULT_OBJECTS_MAX
+
+    def _truncate_objects(self, objects, metrics):
+        """Cap the object list (design D4) and mark truncation in `metrics`.
+
+        The real count is kept in `objects_count` and the marker in
+        `objects_truncated` so the UI can say "100 of 250" — an incomplete
+        list must never look complete.
+        """
+        limit = self._result_objects_max()
+        if limit <= 0 or len(objects) <= limit:
+            return objects
+        metrics['objects_truncated'] = True
+        metrics['objects_count'] = len(objects)
+        return objects[:limit]
+
     def _run_locked_task(self, task_id, owner, trigger, trigger_detail=None,
                          user_id=None):
         """The ONE run path: lock → savepoint → run → record → log.
@@ -616,10 +817,13 @@ class CronTask(models.Model):
             # See `_close_savepoint_safely`.
             sp = None
             run_error = None
+            run_result = None
             try:
                 sp = self.env.cr.savepoint()
                 sp.__enter__()
-                task._run()
+                # The task's return value is captured here, in the ONE run
+                # path — tick, webhook and manual all pass through it (D1).
+                run_result = task._run()
             except Exception as exc:  # noqa: BLE001 — the engine catches all
                 run_error = exc
             finally:
@@ -639,6 +843,8 @@ class CronTask(models.Model):
                 self.env.invalidate_all()
                 failed = self.browse(task_id)
                 failed._record_failure(run_error, duration_ms)
+                # A failed run has NO result: the method raised, so there is
+                # nothing to report (design D6).
                 failed._log_run_record(
                     'error', trigger, trigger_detail,
                     duration_ms=duration_ms, text=str(run_error),
@@ -655,10 +861,17 @@ class CronTask(models.Model):
             self.env.invalidate_all()
             done = self.browse(task_id)
             done._record_success(duration_ms)
+            # Interpret the return value AFTER the run finished and BEFORE
+            # the log is written, in the same transaction (spec: the engine
+            # takes the return value). `run_result` is a plain Python value
+            # in memory — it survives `invalidate_all()`.
+            counters, metrics, objects = done._parse_result(run_result)
+            objects = done._truncate_objects(objects, metrics)
             done._log_run_record(
                 'ok', trigger, trigger_detail,
                 duration_ms=duration_ms,
-                text=_('Ran in %s ms.') % duration_ms, user_id=user_id)
+                text=_('Ran in %s ms.') % duration_ms, user_id=user_id,
+                counters=counters, metrics=metrics, objects=objects)
             if duration_ms > done.timeout_seconds * 1000:
                 _logger.warning(
                     'cron.task %s exceeded the time limit: %s ms > %s s',
@@ -678,14 +891,16 @@ class CronTask(models.Model):
                     'cron.task id=%s: could not clear locked_by', task_id)
 
     def _log_run_record(self, status, trigger, trigger_detail=None,
-                        duration_ms=0, text=None, user_id=None):
-        """Write one run log record. Never raises."""
+                        duration_ms=0, text=None, user_id=None,
+                        counters=None, metrics=None, objects=None):
+        """Write one run log record with its result. Never raises."""
         self.ensure_one()
         try:
             self.env['cron.task.log']._log_run(
                 self, status=status, trigger=trigger,
                 trigger_detail=trigger_detail, duration_ms=duration_ms,
-                text=text, user_id=user_id)
+                text=text, user_id=user_id,
+                counters=counters, metrics=metrics, objects=objects)
         except Exception:  # noqa: BLE001 — history must never break a run
             _logger.exception(
                 'cron.task %s: could not write the run log', self.technical_name)
@@ -1120,7 +1335,6 @@ class CronTask(models.Model):
             # after the first commit, and a session-bound one would leak into
             # the connection pool without this call.
             self._release_tick_lock(lock_id)
-            pass
 
     @api.model
     def _advisory_lock_id(self, cadence):

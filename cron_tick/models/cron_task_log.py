@@ -37,6 +37,42 @@ from odoo import _, api, fields, models
 
 _logger = logging.getLogger(__name__)
 
+
+class NullableInteger(fields.Integer):
+    """An Integer that stores NULL instead of 0 when the value is unset.
+
+    WHY THIS EXISTS (design D5/D11)
+        Odoo's `Integer.convert_to_column` is `int(value or 0)`, so a `None`
+        value is written as 0. For the result counters that is a lie: 0
+        claims a measurement that was not made. A task that reports nothing
+        must leave the column NULL, so that `result_failed > 0` finds only
+        runs that actually measured a failure, and `result_tokens = 0` means
+        "measured, consumed nothing" while NULL means "not measured".
+
+    Scope: the four result counters on `cron.task.log` only.
+    """
+
+    def convert_to_column(self, value, record, values=None, validate=True):
+        if value is None or value is False:
+            return None
+        return int(value)
+
+    def convert_to_column_update(self, value, record):
+        if value is None or value is False:
+            return None
+        return super().convert_to_column_update(value, record)
+
+    def convert_to_cache(self, value, record, validate=True):
+        if isinstance(value, dict):
+            return value.get('id', None)
+        if value is None or value is False:
+            return None
+        return int(value)
+
+    def convert_to_record(self, value, record):
+        # `None` (not 0) so `assertFalse(field)` reads "not reported".
+        return value
+
 # Fallback when the system parameter is missing or unparsable.
 DEFAULT_RETENTION_DAYS = 90
 
@@ -99,6 +135,36 @@ class CronTaskLog(models.Model):
         help='Short description of what happened. The error message for a '
              'failed run.')
 
+    # The run's result — see design D2/D5. The counters are EMPTY when the
+    # task did not report them, never 0: 0 claims a measurement that was
+    # not made. Only `result_count` and `result_failed` are filled by the
+    # conventional `result` dict; the rest are optional.
+    result_count = NullableInteger(
+        help='Number of objects the run touched. Empty when the task did '
+             'not report a result.')
+    result_failed = NullableInteger(
+        help='Number of objects the run failed on. Empty when the task did '
+             'not report a result.')
+    result_remaining = NullableInteger(
+        help='Number of objects left for the next run. Empty when the task '
+             'did not report a result.')
+    result_tokens = NullableInteger(
+        help='Billing tokens consumed by the run. 0 means the run was '
+             'measured and consumed none; empty means it was not measured '
+             '(see design D11).')
+    result_summary = fields.Char(
+        help='One sentence for the list view. Shown instead of the run '
+             'text when present.')
+    result_json = fields.Json(
+        help='Raw result data that does not belong in a column: metrics, '
+             'truncation markers, or an unrecognised return value. Not '
+             'searchable — context for a human opening the run.')
+
+    log_line_ids = fields.One2many(
+        'cron.task.log.line', 'log_id', string='Objects',
+        help='One row per object the run touched. Removed with the log '
+             'record (retention).')
+
     display_name = fields.Char(compute='_compute_display_name')
 
     # ───────────────────────────────────────────────────────────────────
@@ -118,8 +184,9 @@ class CronTaskLog(models.Model):
 
     @api.model
     def _log_run(self, task, status, trigger, trigger_detail=None,
-                 duration_ms=0, text=None, user_id=None):
-        """Create one log record for one run.
+                 duration_ms=0, text=None, user_id=None,
+                 counters=None, metrics=None, objects=None):
+        """Create one log record for one run, with its result.
 
         Called by the engine after the run finished (or was refused). Never
         raises: a broken log write must not turn a successful run into a
@@ -127,22 +194,47 @@ class CronTaskLog(models.Model):
 
         `task` is a `cron.task` recordset (browse'd after `invalidate_all()`
         when the caller came back from a rolled-back savepoint).
+
+        `counters` is the parsed `result` dict (already validated by
+        `cron.task._parse_result`), `metrics` the raw context and `objects`
+        the object rows. The log record and its object rows are written in
+        the SAME savepoint (design D7): history is either whole or absent,
+        never half.
         """
+        counters = counters or {}
+        metrics = dict(metrics or {})
+        objects = objects or []
+
+        # Truncation (D4) is decided by the engine, which knows the cap; the
+        # markers travel in `metrics` and land in `result_json`.
+        vals = {
+            'task_id': task.id,
+            'task_name': task.name,
+            'technical_name': task.technical_name,
+            'module': task.module,
+            'run_at': fields.Datetime.now(),
+            'status': status,
+            'trigger': trigger,
+            'trigger_detail': trigger_detail,
+            'user_id': user_id or False,
+            'duration_ms': duration_ms or 0,
+            'text': text,
+            'result_count': counters.get('count'),
+            'result_failed': counters.get('failed'),
+            'result_remaining': counters.get('remaining'),
+            'result_tokens': counters.get('tokens'),
+            'result_summary': counters.get('summary'),
+            'result_json': metrics or False,
+        }
+        line_vals = [dict(obj) for obj in objects]
         try:
             with self.env.cr.savepoint():
-                return self.sudo().create({
-                    'task_id': task.id,
-                    'task_name': task.name,
-                    'technical_name': task.technical_name,
-                    'module': task.module,
-                    'run_at': fields.Datetime.now(),
-                    'status': status,
-                    'trigger': trigger,
-                    'trigger_detail': trigger_detail,
-                    'user_id': user_id or False,
-                    'duration_ms': duration_ms or 0,
-                    'text': text,
-                })
+                log = self.sudo().create(vals)
+                if line_vals:
+                    for line in line_vals:
+                        line['log_id'] = log.id
+                    self.env['cron.task.log.line'].sudo().create(line_vals)
+                return log
         except Exception:  # noqa: BLE001 — history must never break a run
             _logger.exception(
                 'cron.task.log: could not record a %s run of %s',
