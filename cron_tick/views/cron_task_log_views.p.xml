@@ -79,9 +79,25 @@
                     <group string="Text" colspan="2">
                         <field name="text" nolabel="1" readonly="1"/>
                     </group>
+                    <!-- The object list is shown whenever the task had
+                         objects to point at. When it reported a count but
+                         stored no rows (a sweep over 161 minions has nothing
+                         to click), the line above says so instead of hiding
+                         the section without explanation. -->
                     <group string="Objects" colspan="2"
-                           invisible="not log_line_ids">
-                        <field name="log_line_ids" nolabel="1" readonly="1">
+                           invisible="not log_line_ids and not result_count">
+                        <div colspan="2" invisible="log_line_ids"
+                             class="text-muted">
+                            <span invisible="not result_count">
+                                The run touched <field name="result_count"
+                                class="oe_inline"/> objects, but none of them
+                                is an individual Odoo record — there is
+                                nothing to open. The count is the result.
+                            </span>
+                        </div>
+                        <field name="log_line_count" invisible="1"/>
+                        <field name="log_line_ids" nolabel="1" readonly="1"
+                               invisible="not log_line_ids">
                             <list string="Objects"
                                   decoration-danger="role == 'failed'">
                                 <field name="model"/>

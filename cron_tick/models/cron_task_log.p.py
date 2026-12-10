@@ -165,6 +165,19 @@ class CronTaskLog(models.Model):
         help='One row per object the run touched. Removed with the log '
              'record (retention).')
 
+    log_line_count = fields.Integer(
+        compute='_compute_log_line_count',
+        help='How many object rows this run stored. A run can touch many '
+             'objects and store none: `result_count` counts what the task '
+             'did (161 minions, 269 providers), while this counts the rows '
+             'you can click. They differ when the task has no individual '
+             'Odoo objects to point at, or when the list was truncated.')
+
+    @api.depends('log_line_ids')
+    def _compute_log_line_count(self):
+        for log in self:
+            log.log_line_count = len(log.log_line_ids)
+
     display_name = fields.Char(compute='_compute_display_name')
 
     # ───────────────────────────────────────────────────────────────────
