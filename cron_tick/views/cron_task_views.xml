@@ -20,6 +20,7 @@
                 <field name="cadence_label" optional="show"/>
                 <field name="last_run"/>
                 <field name="last_duration_ms" optional="show"/>
+                <field name="last_result_tokens" optional="hide"/>
                 <field name="failure_count" optional="show"/>
                 <field name="is_locked" optional="hide"/>
                 <field name="is_overdue" optional="hide"/>
@@ -92,6 +93,7 @@
                         <group>
                             <field name="last_run"/>
                             <field name="last_duration_ms"/>
+                            <field name="last_result_tokens"/>
                         </group>
                         <group>
                             <field name="failure_count"/>

@@ -29,6 +29,7 @@ THE ENGINE OWNS THE RUN HISTORY
 import hashlib
 import json
 import logging
+import re
 import time
 
 import psycopg2.errors
@@ -36,6 +37,8 @@ from datetime import timedelta
 
 from odoo import _, SUPERUSER_ID, api, fields, models
 from odoo.exceptions import UserError, ValidationError
+
+from .cron_task_log import NullableInteger
 
 _logger = logging.getLogger(__name__)
 
@@ -174,6 +177,12 @@ class CronTask(models.Model):
     # ── Run history (owned by the engine) ──────────────────────────────
     last_run = fields.Datetime(readonly=True)
     last_duration_ms = fields.Integer(readonly=True)
+    last_result_tokens = NullableInteger(
+        readonly=True,
+        help='Billing tokens consumed by the latest run — the same pattern '
+             'as `last_duration_ms`. Empty when the latest run reported no '
+             'token measurement, never 0: 0 means the run was measured and '
+             'consumed nothing.')
     failure_count = fields.Integer(readonly=True, default=0)
     last_error = fields.Text(readonly=True)
 
@@ -550,11 +559,26 @@ class CronTask(models.Model):
 
         Closing is cleanup, not a result — it must never decide the outcome.
         A dead savepoint is an expected state here, not an error.
+
+        `rollback=False` takes a SEPARATE path. `_FlushingSavepoint.close()`
+        issues `ROLLBACK TO SAVEPOINT` even when asked not to roll back —
+        the flag only decides whether it raises on failure. Measured on
+        ledningssystem 2026-12-11 with `cr.execute` tracing:
+
+            SAVEPOINT "3ed08aae..."
+            ROLLBACK TO SAVEPOINT "3ed08aae..."   <- the task's work, gone
+            RELEASE SAVEPOINT "3ed08aae..."
+
+        A successful run therefore lost everything it wrote while the run
+        log — written afterwards in its own savepoint — survived. The log
+        became a receipt for something that never happened.
         """
         if sp is None or getattr(sp, 'closed', True):
             return True
+        if not rollback:
+            return self._release_savepoint(sp)
         try:
-            sp.close(rollback=rollback)
+            sp.close(rollback=True)
             return True
         except psycopg2.errors.InvalidSavepointSpecification:
             # The savepoint is gone (transaction aborted, or never created).
@@ -565,6 +589,61 @@ class CronTask(models.Model):
         except Exception:  # noqa: BLE001 — cleanup must never mask the run
             _logger.debug(
                 'cron.task: savepoint cleanup failed', exc_info=True)
+            sp.closed = True
+            return False
+
+    def _release_savepoint(self, sp):
+        """RELEASE without the `ROLLBACK TO` that `close()` can issue.
+
+        Returns True when the savepoint is gone, False when it was already
+        dead (the caller then abandons the transaction). Never raises.
+
+        WHY NOT `sp.close(rollback=False)`
+            Odoo's `_FlushingSavepoint._close()` calls `cr.flush()` when
+            asked not to roll back. If that flush raises — measured on
+            ledningssystem 2026-12-11: `FileNotFoundError` for a missing
+            filestore file — the `except` sets `rollback = True` and the
+            `finally` then issues `ROLLBACK TO SAVEPOINT`. The task's work
+            is discarded and the run still reports `ok`, because
+            `_close_savepoint_safely` swallows the exception. That is the
+            whole defect: a successful run lost everything it wrote while
+            the run log — written afterwards in its own savepoint —
+            survived.
+
+        WHY THE IDENTIFIER IS INTERPOLATED
+            PostgreSQL answers `syntax error at or near "'<uuid>'"` to
+            `RELEASE SAVEPOINT %s` (measured). The name is Odoo's generated
+            UUID, so it is validated against `[0-9a-f-]{36}` before it is
+            interpolated — an unexpected form is refused instead of becoming
+            SQL injection.
+        """
+        # Flush BEFORE releasing. `_close()` would do it, and a raising
+        # flush is what made it roll back. Doing it here means the release
+        # below is unconditional: a flush error is a separate problem
+        # (broken filestore), not a reason to discard the task's work.
+        try:
+            self.env.cr.flush()
+        except Exception:  # noqa: BLE001 — a broken flush must not lose work
+            _logger.warning(
+                'cron.task: flush before release failed — releasing anyway',
+                exc_info=True)
+        name = getattr(sp, 'name', None) or ''
+        if not re.fullmatch(r'[0-9a-f-]{36}', name):
+            _logger.error(
+                'cron.task: unexpected savepoint name %r — cannot release',
+                name)
+            sp.closed = True
+            return False
+        try:
+            self.env.cr.execute('RELEASE SAVEPOINT "%s"' % name)
+            sp.closed = True
+            return True
+        except psycopg2.errors.InvalidSavepointSpecification:
+            sp.closed = True
+            return False
+        except Exception:  # noqa: BLE001 — cleanup must never mask the run
+            _logger.debug(
+                'cron.task: savepoint release failed', exc_info=True)
             sp.closed = True
             return False
 
@@ -860,12 +939,12 @@ class CronTask(models.Model):
             duration_ms = int((time.monotonic() - started) * 1000)
             self.env.invalidate_all()
             done = self.browse(task_id)
-            done._record_success(duration_ms)
-            # Interpret the return value AFTER the run finished and BEFORE
-            # the log is written, in the same transaction (spec: the engine
-            # takes the return value). `run_result` is a plain Python value
-            # in memory — it survives `invalidate_all()`.
+            # Interpret the return value BEFORE recording, so the task's
+            # `last_result_tokens` follows the same counters as the log
+            # (design D3). `run_result` is a plain Python value in memory —
+            # it survives `invalidate_all()`.
             counters, metrics, objects = done._parse_result(run_result)
+            done._record_success(duration_ms, counters)
             objects = done._truncate_objects(objects, metrics)
             done._log_run_record(
                 'ok', trigger, trigger_detail,
@@ -983,12 +1062,20 @@ class CronTask(models.Model):
     # Recording (D8, D9)
     # ───────────────────────────────────────────────────────────────────
 
-    def _record_success(self, duration_ms):
-        """Record a successful run. Resets the failure counter."""
+    def _record_success(self, duration_ms, counters=None):
+        """Record a successful run. Resets the failure counter.
+
+        `counters` is the parsed `result` dict (design D3). `last_result_tokens`
+        follows the latest run the same way `last_duration_ms` does — and is
+        left EMPTY when the run reported no token value, never 0: 0 means the
+        run was measured and consumed nothing.
+        """
         self.ensure_one()
+        counters = counters or {}
         self.write({
             'last_run': fields.Datetime.now(),
             'last_duration_ms': duration_ms,
+            'last_result_tokens': counters.get('tokens'),
             'failure_count': 0,
             'last_error': False,
             'locked_by': False,

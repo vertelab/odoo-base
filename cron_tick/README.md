@@ -403,6 +403,54 @@ tick. They run again on the next tick. The alternative — measured 2026-11-11
 escapes the run path has a blast radius of one task instead of the whole
 tick.
 
+### Release on success — never roll back (2026-12-11)
+
+A **successful** run must keep what it wrote. `_close_savepoint_safely(sp,
+rollback=False)` used to call `sp.close(rollback=False)`, which looks right
+and is not:
+
+```python
+# odoo/sql_db.py — _FlushingSavepoint
+def _close(self, rollback):
+    try:
+        if not rollback:
+            self._cr.flush()      # <- raises
+    except Exception:
+        rollback = True           # <- the release becomes a rollback
+        raise
+    finally:
+        super()._close(rollback)  # ROLLBACK TO SAVEPOINT + RELEASE
+```
+
+If `flush()` raises — measured on ledningssystem 2026-12-11: `FileNotFoundError`
+for a missing filestore file, 200 of 200 absent — the `except` sets
+`rollback = True` and the `finally` issues `ROLLBACK TO SAVEPOINT`. The task's
+work is discarded while the run reports `ok`, because `_close_savepoint_safely`
+swallows the exception. The run log, written afterwards in its own savepoint,
+survives — so the log is a receipt for something that never happened.
+
+`rollback=False` therefore takes a separate path:
+
+1. **Flush best effort.** A raising flush is logged and ignored: a broken
+   filestore is its own problem, not a reason to lose the task's work.
+2. **`RELEASE SAVEPOINT "<name>"`** with no `ROLLBACK TO` first.
+
+The identifier cannot be parameterised — PostgreSQL answers `syntax error at
+or near "'<uuid>'"` to `RELEASE SAVEPOINT %s` (measured). The name is Odoo's
+generated UUID and is validated against `[0-9a-f-]{36}` before it is
+interpolated.
+
+`tests/test_cron_savepoint.py` pins this by observing the SQL the engine
+issues: the success path must contain `RELEASE` and no `ROLLBACK`. A status of
+`ok` is exactly what the defect produced, so the status is not evidence.
+
+### `last_result_tokens`
+
+`cron.task` carries `last_result_tokens` next to `last_duration_ms`: the
+token count the latest run reported. It is **empty** when the run reported no
+measurement, never 0 — 0 means the run was measured and consumed nothing. A
+failed run leaves it untouched: it has no result.
+
 After `max_failures` consecutive failures the task is deactivated
 automatically.
 

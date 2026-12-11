@@ -294,10 +294,12 @@ cron_tick/data/config_data.xml
 cron_tick/data/cron_log_data.xml
 cron_tick/data/cron_tick_data.xml
 cron_tick/migrations/18.0.2.2.0/post-migrate.py
+cron_tick/migrations/18.0.2.5.5/post-migrate.py
 cron_tick/models/cron_task.py
 cron_tick/models/cron_task_log_line.py
 cron_tick/models/poison_probe.py
 cron_tick/security/ir.model.access.csv
+cron_tick/tests/test_cron_savepoint.py
 cron_tick/tests/test_cron_task_result.py
 discuss_multi_thread/static/description/index.html
 discuss_multi_thread/static/src/js/message_actions.js
