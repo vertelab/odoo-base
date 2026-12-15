@@ -147,6 +147,16 @@ msgid "Last Duration Ms"
 msgstr "Varaktighet (ms)"
 
 #. module: cron_tick
+#: model:ir.model.fields,field_description:cron_tick.field_cron_task__disabled_reason
+msgid "Disabled because"
+msgstr "Avstängd därför"
+
+#. module: cron_tick
+#: model:ir.model.fields,help:cron_tick.field_cron_task__disabled_reason
+msgid "Why the task is switched off. Required when `active` is False — a task that sits in the list without a reason is indistinguishable from one that was forgotten."
+msgstr "Varför jobbet är avstängt. Obligatoriskt när aktiv är av — ett jobb som ligger i listan utan orsak går inte att skilja från ett bortglömt."
+
+#. module: cron_tick
 #: model:ir.model.fields,field_description:cron_tick.field_cron_task__last_error
 msgid "Last Error"
 msgstr "Senaste fel"
