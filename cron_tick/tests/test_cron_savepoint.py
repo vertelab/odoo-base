@@ -217,6 +217,110 @@ class TestSavepointRelease(TransactionCase):
                 [('task_name', '=', marker)]),
             'a raising flush must not discard the task\'s work')
 
+    def test_a_task_that_committed_keeps_its_work(self):
+        """A COMMIT inside the task removes the savepoint — not the work.
+
+        MEASURED 2026-12-15 on ledningssystem: `ai_okf_index_dirty` runs a
+        nested `coworker.run()`, whose checkpoint callback calls
+        `cr.commit()` (`ai_coworker.py:5839 _commit_checkpoint`, reached via
+        `loop.py:376 _checkpoint`). A COMMIT destroys every savepoint in the
+        transaction, so the engine's `RELEASE SAVEPOINT "<uuid>"` answers
+        `InvalidSavepointSpecification: does not exist`.
+
+        Before the fix the engine read "no savepoint" as "cleanup failed",
+        called `_abandon_transaction()` -> `cr.rollback()`, and discarded
+        everything written after the commit. The run reported `ok` while the
+        writes were gone: 38 identical `OKF: indexed dms.directory,134` in a
+        row, the logged concept ids absent from the database.
+
+        The simulation raises `InvalidSavepointSpecification` on the RELEASE
+        only — the transaction stays alive, which is exactly the state a
+        COMMIT leaves behind (PostgreSQL answers normally, it has simply
+        forgotten the savepoint).
+        """
+        import psycopg2.errors
+
+        marker = 'savepoint-committed-%s' % id(self)
+
+        def _create(self_):
+            self.env['cron.task.log'].sudo().create({
+                'task_id': task.id,
+                'task_name': marker,
+                'status': 'ok',
+                'trigger': 'manual',
+            })
+            return 1
+
+        task = self._make_task(
+            'probe_committed', 'cron.task', '_retention_days')
+
+        real_execute = type(self.env.cr).execute
+        abandon_calls = []
+
+        def _forbidden_abandon(self_):
+            # Inside a test `cr.rollback` is patched to Odoo's `forbidden`,
+            # so `_abandon_transaction` returns without doing anything and
+            # the write survives even on the OLD code. Asserting the CALL is
+            # therefore the only honest check here.
+            abandon_calls.append(True)
+
+        def _execute_without_savepoint(cr, query, params=None, *a, **k):
+            if str(query).upper().startswith('RELEASE SAVEPOINT'):
+                raise psycopg2.errors.InvalidSavepointSpecification(
+                    'savepoint does not exist')
+            return real_execute(cr, query, params, *a, **k)
+
+        with mock.patch.object(
+                type(self.Task), '_retention_days', _create, create=True), \
+             mock.patch.object(
+                 type(self.env.cr), 'execute', _execute_without_savepoint), \
+             mock.patch.object(
+                 type(self.Task), '_abandon_transaction',
+                 _forbidden_abandon, create=True):
+            result = task._execute(owner='test', trigger='manual')
+
+        self.assertEqual(
+            result['status'], 'ok',
+            'a missing savepoint is not the task\'s failure')
+        self.assertFalse(
+            abandon_calls,
+            'the engine abandoned a LIVE transaction because the savepoint '
+            'was gone — that is the defect: a COMMIT inside the task made '
+            'the writes durable, and rollback() threw them away')
+        self.assertTrue(
+            self.env['cron.task.log'].search_count(
+                [('task_name', '=', marker)]),
+            'a COMMIT inside the task made the writes durable — the engine '
+            'must not roll them away afterwards')
+
+    def test_a_dead_transaction_is_still_abandoned(self):
+        """A dead transaction is a real cleanup failure — abandon it.
+
+        The two states look alike from the savepoint's point of view (both
+        answer `InvalidSavepointSpecification`) but demand different
+        handling: a live transaction has nothing to recover, a dead one
+        must go through `_abandon_transaction()` or the connection stays in
+        `InFailedSqlTransaction`.
+        """
+        task = self._make_task(
+            'probe_dead', 'cron.task.log', '_retention_days')
+
+        import psycopg2.extensions as ext
+
+        class _DeadCnxn:
+            def get_transaction_status(self):
+                return ext.TRANSACTION_STATUS_INERROR
+
+        class _FakeSp:
+            closed = False
+            name = '00000000-0000-0000-0000-000000000000'
+
+        with mock.patch.object(self.env.cr, '_cnx', _DeadCnxn()):
+            self.assertFalse(task._transaction_is_alive())
+            self.assertFalse(
+                task._release_savepoint(_FakeSp()),
+                'a dead transaction must be abandoned, not kept')
+
 
 class TestLastResultTokens(TransactionCase):
     """`cron.task.last_result_tokens` follows the latest run (design D3)."""
