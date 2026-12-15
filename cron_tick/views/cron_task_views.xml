@@ -25,6 +25,7 @@
                 <field name="is_locked" optional="hide"/>
                 <field name="is_overdue" optional="hide"/>
                 <field name="run_log_count" optional="hide"/>
+                <field name="disabled_reason" optional="hide"/>
                 <field name="active" widget="boolean_toggle"/>
             </list>
         </field>
@@ -62,6 +63,9 @@
                                    placeholder="e.g. skill_sync"/>
                             <field name="module"/>
                             <field name="active"/>
+                            <field name="disabled_reason"
+                                   invisible="active"
+                                   placeholder="Why is this task switched off?"/>
                         </group>
                         <group string="What runs">
                             <field name="model_name"

@@ -160,6 +160,11 @@ class CronTask(models.Model):
         default=True, tracking=True,
         help='Deactivated automatically after `max_failures` consecutive '
              'failures. Re-activate to resume scheduling.')
+    disabled_reason = fields.Text(
+        string='Disabled because', tracking=True,
+        help='Why the task is switched off. Required when `active` is '
+             'False — a task that sits in the list without a reason is '
+             'indistinguishable from one that was forgotten.')
 
     # ── Execution ──────────────────────────────────────────────────────
     timeout_seconds = fields.Integer(
@@ -250,6 +255,26 @@ class CronTask(models.Model):
                 'The task "%s" has an interval type but no interval '
                 'number.') % self.technical_name)
 
+    @api.constrains('active', 'disabled_reason')
+    def _check_disabled_reason(self):
+        """A switched-off task must say why it is switched off.
+
+        NOTE: as with `_check_schedule`, `@api.constrains` only fires when
+        one of the named fields is present in `vals`, so `create()` calls
+        this explicitly.
+        """
+        for task in self:
+            task._validate_disabled_reason()
+
+    def _validate_disabled_reason(self):
+        """Validate the disabled reason on a single record."""
+        self.ensure_one()
+        if not self.active and not (self.disabled_reason or '').strip():
+            raise ValidationError(_(
+                'The task "%s" is switched off but has no reason given. '
+                'Fill in "Disabled because" so the next reader knows why.')
+                % self.technical_name)
+
     @api.model_create_multi
     def create(self, vals_list):
         """Validate the schedule on create.
@@ -261,6 +286,7 @@ class CronTask(models.Model):
         tasks = super().create(vals_list)
         for task in tasks:
             task._validate_schedule()
+            task._validate_disabled_reason()
         return tasks
 
     @api.depends('locked_by')
@@ -1183,7 +1209,16 @@ class CronTask(models.Model):
             'locked_at': False,
         }
         if deactivated:
+            # The constraint `_check_disabled_reason` requires a reason on
+            # every inactive task. Without this write the deactivation would
+            # raise in `write()` below and the failure record would be lost
+            # (see the dead-connection guard above — the same outcome by a
+            # different route).
             vals['active'] = False
+            vals['disabled_reason'] = _(
+                'Deactivated automatically after %(count)s consecutive '
+                'failures. Last error: %(error)s',
+                count=count, error=str(exc)[:500])
             _logger.error(
                 'cron.task %s deactivated after %s consecutive failures',
                 self.technical_name, count)

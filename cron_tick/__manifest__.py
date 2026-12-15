@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Cron: Tick Engine',
-    'version': '2.5.5',
+    'version': '2.6.0',
     'summary': 'Declarative scheduling — one engine, five cadences',
     'category': 'Hidden',
     'author': 'Vertel Sverige AB',
