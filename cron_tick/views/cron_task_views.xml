@@ -92,6 +92,7 @@
                         <group string="Execution">
                             <field name="timeout_seconds"/>
                             <field name="max_failures"/>
+                            <field name="batch_size"/>
                         </group>
                     </group>
                     <group string="Run history" colspan="2">

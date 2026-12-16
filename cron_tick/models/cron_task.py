@@ -180,6 +180,12 @@ class CronTask(models.Model):
         help='Number of consecutive failures before the task is '
              'automatically deactivated.')
 
+    batch_size = fields.Integer(
+        default=0,
+        help='How many records one run processes (0 = the task method\'s '
+             'own default). Passed to the method as the `batch_size` '
+             'keyword argument when the method accepts one.')
+
     # ── Run history (owned by the engine) ──────────────────────────────
     last_run = fields.Datetime(readonly=True)
     last_duration_ms = fields.Integer(readonly=True)
@@ -526,7 +532,21 @@ class CronTask(models.Model):
             raise UserError(_(
                 'The method "%s" does not exist on the model "%s" (task %s).'
             ) % (self.method_name, self.model_name, self.technical_name))
+        # `batch_size` (0 = the method's own default) is passed as a keyword
+        # argument when the method accepts one — so a task can process more
+        # records per run without a code change.
+        if self.batch_size and self._accepts_batch_size(method):
+            return method(batch_size=self.batch_size)
         return method()
+
+    def _accepts_batch_size(self, method):
+        """Does the task method take a `batch_size` parameter?"""
+        import inspect
+        try:
+            sig = inspect.signature(method)
+        except (TypeError, ValueError):
+            return False
+        return 'batch_size' in sig.parameters
 
     def _execute(self, owner='manual', trigger=None, trigger_detail=None):
         """Run the task with locking, measuring and recording.
