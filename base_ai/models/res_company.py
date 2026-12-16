@@ -40,8 +40,30 @@ class ResCompany(models.Model):
 
         Bara innehållsfält. Tekniska fält (login_date, last_login) och
         räknare ändras ofta och säger inget om texten.
+
+        `company_mission` / `company_values` (ai_agent_core) är bolagets
+        identitet — de ska indexeras (legacy-okf-indexer-duplicates 3.3).
         """
-        return {'name', 'email', 'phone', 'website', 'vat', 'street', 'city', 'zip', 'active'}
+        return {'name', 'email', 'phone', 'website', 'vat', 'street',
+                'city', 'zip', 'active',
+                'company_mission', 'company_values'}
+
+    def _okf_summary_source(self, owner_vals=None):
+        """Bolagets identitet ur mission/values (legacy-okf-indexer-duplicates 3.3).
+
+        Den generiska sammanfattningen bygger på okf_body (HTML/Text-fält +
+        name), men mission och values ska synas i sammanfattningen.
+        Returnerar None när inget är satt — då tar fallbackkedjan vid.
+        """
+        self.ensure_one()
+        parts = []
+        if self.company_mission:
+            parts.append('Mission: {}'.format(self._okf_html_to_text(
+                self.company_mission)))
+        if self.company_values:
+            parts.append('Values: {}'.format(self._okf_html_to_text(
+                self.company_values)))
+        return '\n'.join(parts) or None
 
     def _okf_skip_reason(self):
         """Arkiverad post = "tomt just nu", inte "tomt för alltid"."""
