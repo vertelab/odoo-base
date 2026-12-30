@@ -3,3 +3,5 @@ access_cron_task_user,cron.task.user,model_cron_task,base.group_user,1,0,0,0
 access_cron_task_system,cron.task.system,model_cron_task,base.group_system,1,1,1,1
 access_cron_task_log_user,cron.task.log.user,model_cron_task_log,base.group_user,1,0,0,0
 access_cron_task_log_system,cron.task.log.system,model_cron_task_log,base.group_system,1,1,1,1
+access_cron_task_log_line_user,cron.task.log.line.user,model_cron_task_log_line,base.group_user,1,0,0,0
+access_cron_task_log_line_system,cron.task.log.line.system,model_cron_task_log_line,base.group_system,1,1,1,1
