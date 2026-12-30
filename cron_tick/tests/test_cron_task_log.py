@@ -267,7 +267,8 @@ class TestChatter(CronTaskTestBase):
 
     def test_reactivation_posts_message(self):
         """Switching a deactivated task back on is visible in chatter."""
-        self.task_fail.write({'active': False})
+        self.task_fail.write({
+            'active': False, 'disabled_reason': 'test: switched off'})
         self.task_fail.write({'active': True})
         notes = self.notes_of(self.task_fail)
         self.assertEqual(len(notes), 1)
