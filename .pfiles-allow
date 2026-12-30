@@ -483,3 +483,4 @@ workspace_onboarding/demo/slide_slide_demo.xml
 workspace_onboarding/static/description/index.html
 workspace_onboarding/tests/test_module_load.py
 workspace_onboarding/views/slide_channel_data.xml
+cron_tick/security/ir.access.csv
