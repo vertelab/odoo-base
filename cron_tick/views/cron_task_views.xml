@@ -20,10 +20,12 @@
                 <field name="cadence_label" optional="show"/>
                 <field name="last_run"/>
                 <field name="last_duration_ms" optional="show"/>
+                <field name="last_result_tokens" optional="hide"/>
                 <field name="failure_count" optional="show"/>
                 <field name="is_locked" optional="hide"/>
                 <field name="is_overdue" optional="hide"/>
                 <field name="run_log_count" optional="hide"/>
+                <field name="disabled_reason" optional="hide"/>
                 <field name="active" widget="boolean_toggle"/>
             </list>
         </field>
@@ -61,6 +63,10 @@
                                    placeholder="e.g. skill_sync"/>
                             <field name="module"/>
                             <field name="active"/>
+                            <field name="disabled_reason"
+                                   invisible="active"
+                                   required="not active"
+                                   placeholder="Why is this task switched off?"/>
                         </group>
                         <group string="What runs">
                             <field name="model_name"
@@ -86,12 +92,14 @@
                         <group string="Execution">
                             <field name="timeout_seconds"/>
                             <field name="max_failures"/>
+                            <field name="batch_size"/>
                         </group>
                     </group>
                     <group string="Run history" colspan="2">
                         <group>
                             <field name="last_run"/>
                             <field name="last_duration_ms"/>
+                            <field name="last_result_tokens"/>
                         </group>
                         <group>
                             <field name="failure_count"/>
